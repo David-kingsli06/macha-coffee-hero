@@ -1,6 +1,8 @@
 "use client";
 
-import React, { useEffect, useRef, useState, useCallback } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { createFrameStore, getDecodeWindowSize } from "../lib/frameStore";
+import { drawCover, fitCanvas } from "../lib/canvas";
 
 interface Stage {
   id: string;
@@ -87,10 +89,16 @@ const STAGES: Stage[] = [
 ];
 
 const TOTAL_FRAMES = 190;
+// Time constant of the easing toward the input position, in seconds.
+const SMOOTHING_SECONDS = 0.15;
+
+const getFrameUrl = (_folder: string, frameNumber: number) =>
+  `/frames/matcha/frame_${String(frameNumber).padStart(3, "0")}.webp`;
 
 export default function MatchaScrollHero() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const imagesRef = useRef<HTMLImageElement[]>([]);
+  // Restarts the playback loop after the target position changes.
+  const wakeRef = useRef<() => void>(() => {});
   const [imagesLoaded, setImagesLoaded] = useState(false);
   const [loadProgress, setLoadProgress] = useState(0);
 
@@ -102,117 +110,112 @@ export default function MatchaScrollHero() {
   const [displayProgress, setDisplayProgress] = useState(0);
   const [displayFrame, setDisplayFrame] = useState(1);
 
-  // Frame rendering helper on canvas
-  const renderFrame = useCallback((img: HTMLImageElement | undefined) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !img || !img.complete || img.naturalWidth === 0) return;
-
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-    const width = window.innerWidth;
-    const height = window.innerHeight;
-
-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-      canvas.width = width * dpr;
-      canvas.height = height * dpr;
-    }
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, width, height);
-
-    const imgWidth = img.naturalWidth;
-    const imgHeight = img.naturalHeight;
-    const hRatio = width / imgWidth;
-    const vRatio = height / imgHeight;
-    const ratio = Math.max(hRatio, vRatio);
-
-    const centerShiftX = (width - imgWidth * ratio) / 2;
-    const centerShiftY = (height - imgHeight * ratio) / 2;
-
-    ctx.drawImage(
-      img,
-      0,
-      0,
-      imgWidth,
-      imgHeight,
-      centerShiftX,
-      centerShiftY,
-      imgWidth * ratio,
-      imgHeight * ratio
-    );
-
-    ctx.restore();
-  }, []);
-
-  // Preload frames
+  // Frame loading, canvas drawing and smoothed playback
   useEffect(() => {
-    let isCancelled = false;
-    const images: HTMLImageElement[] = new Array(TOTAL_FRAMES);
-    let loadedCount = 0;
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d", { alpha: false });
+    if (!canvas || !ctx) return;
 
-    for (let i = 1; i <= TOTAL_FRAMES; i++) {
-      const img = new Image();
-      const paddedIndex = String(i).padStart(3, "0");
-      img.src = `/frames/matcha/frame_${paddedIndex}.webp`;
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let targetFrame = 0;
+    let drawnBitmap: ImageBitmap | null = null;
+    let drawRequest = 0;
+    let loop = 0;
+    let lastTime = 0;
 
-      img.onload = () => {
-        if (isCancelled) return;
-        loadedCount++;
-        images[i - 1] = img;
-        const prog = Math.round((loadedCount / TOTAL_FRAMES) * 100);
-        setLoadProgress(prog);
+    const store = createFrameStore({
+      scenes: [{ folder: "matcha", frameCount: TOTAL_FRAMES }],
+      getUrl: getFrameUrl,
+      windowSize: getDecodeWindowSize(),
+      // Decodes finish in bursts, so draw at most once per screen refresh.
+      onDecoded: () => {
+        if (drawRequest) return;
+        drawRequest = requestAnimationFrame(() => {
+          drawRequest = 0;
+          draw();
+        });
+      },
+      onProgress: (percent, ready) => {
+        setLoadProgress(percent);
+        if (ready) setImagesLoaded(true);
+      },
+    });
 
-        if (loadedCount === 1) {
-          renderFrame(img);
-        }
-
-        if (loadedCount === TOTAL_FRAMES) {
-          imagesRef.current = images;
-          setImagesLoaded(true);
-        }
-      };
-
-      img.onerror = () => {
-        if (isCancelled) return;
-        loadedCount++;
-        if (loadedCount === TOTAL_FRAMES) {
-          imagesRef.current = images;
-          setImagesLoaded(true);
-        }
-      };
+    // Draws the best available frame, skipping repeat draws.
+    function draw() {
+      if (!ctx) return;
+      const nearest = store.getNearest(targetFrame);
+      if (!nearest || nearest.bitmap === drawnBitmap) return;
+      drawCover(ctx, nearest.bitmap);
+      drawnBitmap = nearest.bitmap;
     }
+
+    // Eases at the same speed on any refresh rate, and stops once caught up,
+    // so the page is not re-rendered while nothing moves.
+    const tick = (time: number) => {
+      const elapsed = Math.min(0.1, lastTime ? (time - lastTime) / 1000 : 1 / 60);
+      lastTime = time;
+      const target = targetProgressRef.current;
+      const ease = reduceMotion ? 1 : 1 - Math.exp(-elapsed / SMOOTHING_SECONDS);
+      let progress = currentProgressRef.current;
+      progress += (target - progress) * ease;
+      const settled = Math.abs(target - progress) * TOTAL_FRAMES < 0.1;
+      if (settled) progress = target;
+      currentProgressRef.current = progress;
+
+      const frame = Math.round(progress * (TOTAL_FRAMES - 1));
+      if (frame !== targetFrame) {
+        targetFrame = frame;
+        store.setPlayhead(frame);
+      }
+      draw();
+
+      // Stage ranges have small gaps between them, so pick the last one begun.
+      const stageIdx = STAGES.reduce((found, s, i) => (progress >= s.range[0] ? i : found), 0);
+      setActiveStageIndex(stageIdx);
+      setDisplayProgress(progress);
+      setDisplayFrame(frame + 1);
+
+      loop = settled ? 0 : requestAnimationFrame(tick);
+      if (settled) lastTime = 0;
+    };
+
+    wakeRef.current = () => {
+      if (!loop) loop = requestAnimationFrame(tick);
+    };
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (fitCanvas(canvas)) {
+        drawnBitmap = null; // resizing clears the canvas
+        draw();
+      }
+    });
+    resizeObserver.observe(canvas);
+    fitCanvas(canvas);
+    store.start();
 
     return () => {
-      isCancelled = true;
+      wakeRef.current = () => {};
+      resizeObserver.disconnect();
+      cancelAnimationFrame(loop);
+      cancelAnimationFrame(drawRequest);
+      store.destroy();
     };
-  }, [renderFrame]);
-
-  // Handle window resize
-  useEffect(() => {
-    const handleResize = () => {
-      const idx = Math.max(0, Math.min(TOTAL_FRAMES - 1, displayFrame - 1));
-      if (imagesRef.current[idx]) {
-        renderFrame(imagesRef.current[idx]);
-      }
-    };
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
-  }, [displayFrame, renderFrame]);
+  }, []);
 
   // Virtual Inertia / Smooth Scroll Wheel & Touch Handler
   useEffect(() => {
     let touchStartY = 0;
+    const moveTo = (progress: number) => {
+      targetProgressRef.current = Math.max(0, Math.min(1, progress));
+      wakeRef.current();
+    };
 
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const delta = e.deltaY * 0.00045;
-      targetProgressRef.current = Math.max(
-        0,
-        Math.min(1, targetProgressRef.current + delta)
-      );
+      // Some browsers report the wheel in lines or pages instead of pixels.
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? window.innerHeight : 1;
+      moveTo(targetProgressRef.current + e.deltaY * unit * 0.00045);
     };
 
     const handleTouchStart = (e: TouchEvent) => {
@@ -227,21 +230,19 @@ export default function MatchaScrollHero() {
         const touchY = e.touches[0].clientY;
         const deltaY = touchStartY - touchY;
         touchStartY = touchY;
-        const delta = deltaY * 0.0012;
-        targetProgressRef.current = Math.max(
-          0,
-          Math.min(1, targetProgressRef.current + delta)
-        );
+        moveTo(targetProgressRef.current + deltaY * 0.0012);
       }
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Leave Space to a focused button, so keyboard users can press it.
+      if (e.key === " " && e.target instanceof HTMLButtonElement) return;
       if (e.key === "ArrowDown" || e.key === "PageDown" || e.key === " ") {
         e.preventDefault();
-        targetProgressRef.current = Math.min(1, targetProgressRef.current + 0.08);
+        moveTo(targetProgressRef.current + 0.08);
       } else if (e.key === "ArrowUp" || e.key === "PageUp") {
         e.preventDefault();
-        targetProgressRef.current = Math.max(0, targetProgressRef.current - 0.08);
+        moveTo(targetProgressRef.current - 0.08);
       }
     };
 
@@ -258,44 +259,11 @@ export default function MatchaScrollHero() {
     };
   }, []);
 
-  // 60FPS Inertial Animation Loop
-  useEffect(() => {
-    let animId: number;
-
-    const tick = () => {
-      const diff = targetProgressRef.current - currentProgressRef.current;
-      currentProgressRef.current += diff * 0.055;
-
-      const progress = currentProgressRef.current;
-      const targetFrame = progress * (TOTAL_FRAMES - 1);
-      const frameIndex = Math.round(targetFrame);
-      const safeIndex = Math.max(0, Math.min(TOTAL_FRAMES - 1, frameIndex));
-
-      if (imagesRef.current[safeIndex]) {
-        renderFrame(imagesRef.current[safeIndex]);
-      }
-
-      const stageIdx = STAGES.findIndex(
-        (s) => progress >= s.range[0] && progress <= s.range[1]
-      );
-      if (stageIdx !== -1) {
-        setActiveStageIndex(stageIdx);
-      }
-
-      setDisplayProgress(progress);
-      setDisplayFrame(safeIndex + 1);
-
-      animId = requestAnimationFrame(tick);
-    };
-
-    animId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(animId);
-  }, [renderFrame]);
-
   // Jump or scrub to specific stage
   const jumpToStage = (stageIdx: number) => {
     const stage = STAGES[stageIdx];
     targetProgressRef.current = stage.progressTarget;
+    wakeRef.current();
   };
 
   // Scrub bar direct click
@@ -304,6 +272,7 @@ export default function MatchaScrollHero() {
     const clickX = e.clientX - rect.left;
     const newProgress = Math.max(0, Math.min(1, clickX / rect.width));
     targetProgressRef.current = newProgress;
+    wakeRef.current();
   };
 
   return (
@@ -312,24 +281,23 @@ export default function MatchaScrollHero() {
       {/* Background ambient lighting vignette */}
       <div className="pointer-events-none absolute inset-0 z-0">
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[700px] h-[700px] bg-emerald-600/10 blur-[180px] rounded-full pointer-events-none" />
-        <div className="absolute inset-0 bg-radial-gradient from-transparent via-black/40 to-black/90 pointer-events-none" />
-      </div>
+              </div>
 
       {/* Floating Top Brand Mark */}
       <div className="absolute top-8 left-8 md:top-12 md:left-14 z-30 flex items-center gap-3 pointer-events-none">
         <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.9)] animate-pulse" />
-        <span className="font-mono text-[11px] tracking-[0.28em] uppercase text-zinc-400 font-semibold">
+        <span className="font-mono text-[11px] tracking-[0.28em] uppercase text-white font-semibold [text-shadow:0_1px_8px_rgba(0,0,0,0.8)]">
           KURA LABS / KYOTO
         </span>
       </div>
 
       {/* Top Right Frame Status */}
-      <div className="absolute top-8 right-8 md:top-12 md:right-14 z-30 font-mono text-[11px] tracking-widest text-zinc-500 hidden sm:block pointer-events-none">
-        <span className="text-zinc-300">FRAME</span>{" "}
+      <div className="absolute top-8 right-8 md:top-12 md:right-14 z-30 font-mono text-[11px] tracking-widest text-white hidden sm:block pointer-events-none [text-shadow:0_1px_8px_rgba(0,0,0,0.8)]">
+        <span>FRAME</span>{" "}
         <span className="text-emerald-400">
           {String(displayFrame).padStart(3, "0")}
         </span>
-        <span className="text-zinc-600"> / {TOTAL_FRAMES}</span>
+        <span className="text-white/70"> / {TOTAL_FRAMES}</span>
       </div>
 
       {/* Center 60FPS Canvas */}
@@ -338,6 +306,8 @@ export default function MatchaScrollHero() {
           ref={canvasRef}
           className="w-full h-full object-cover transition-opacity duration-700 pointer-events-none"
         />
+        {/* Darkens the bright footage enough for the white text to be read */}
+        <div className="absolute inset-0 bg-black/35 pointer-events-none" />
 
         {/* Initial Loading Screen */}
         {!imagesLoaded && (
@@ -360,23 +330,23 @@ export default function MatchaScrollHero() {
         )}
 
         {/* Stage Overlays */}
-        <div className="absolute inset-0 pointer-events-none z-20 flex items-center px-8 md:px-16 lg:px-24">
+        <div className="absolute inset-0 pointer-events-none z-20 flex items-center px-8 md:px-16 lg:px-24 [text-shadow:0_1px_12px_rgba(0,0,0,0.75)]">
           {STAGES.map((stage, idx) => {
             const isActive = activeStageIndex === idx;
 
             return (
               <div
                 key={stage.id}
-                className={`absolute transition-all duration-700 ease-out transform ${
+                className={`absolute transition-[opacity,transform] duration-700 ease-out transform ${
                   stage.position === "center"
                     ? "inset-x-0 mx-auto max-w-3xl text-center items-center flex flex-col px-6"
                     : stage.position === "left"
-                    ? "left-8 md:left-16 lg:left-24 max-w-xl text-left"
-                    : "right-8 md:right-16 lg:right-24 max-w-xl text-left md:text-right"
+                    ? "inset-x-6 md:right-auto md:left-16 lg:left-24 max-w-xl text-left"
+                    : "inset-x-6 md:left-auto md:right-16 lg:right-24 max-w-xl text-left md:text-right"
                 } ${
                   isActive
-                    ? "opacity-100 translate-y-0 filter blur-0 pointer-events-auto"
-                    : "opacity-0 translate-y-8 filter blur-sm pointer-events-none"
+                    ? "opacity-100 translate-y-0 pointer-events-auto"
+                    : "opacity-0 translate-y-8 pointer-events-none"
                 }`}
               >
                 {/* Category Pill Tag */}
@@ -385,7 +355,7 @@ export default function MatchaScrollHero() {
                     stage.position === "right" ? "md:ml-auto" : ""
                   } ${
                     isActive
-                      ? "bg-white/[0.04] border-white/20 text-emerald-400 shadow-[0_0_20px_rgba(16,185,129,0.15)]"
+                      ? "bg-black/50 border-white/20 text-emerald-200 shadow-[0_0_20px_rgba(16,185,129,0.15)]"
                       : "bg-transparent border-white/10 text-zinc-500"
                   }`}
                 >
@@ -399,12 +369,12 @@ export default function MatchaScrollHero() {
                 </h1>
 
                 {/* Subtitle */}
-                <h2 className="text-xs sm:text-sm md:text-base font-mono font-medium tracking-[0.18em] uppercase text-emerald-400 mb-4">
+                <h2 className="text-xs sm:text-sm md:text-base font-mono font-medium tracking-[0.18em] uppercase text-emerald-200 mb-4">
                   {stage.subtitle}
                 </h2>
 
                 {/* Description */}
-                <p className="text-zinc-400 text-xs sm:text-sm md:text-base font-normal leading-relaxed max-w-md mb-8">
+                <p className="text-white text-xs sm:text-sm md:text-base font-normal leading-relaxed max-w-md mb-8">
                   {stage.description}
                 </p>
 
@@ -421,7 +391,7 @@ export default function MatchaScrollHero() {
                   {stage.stats.map((stat) => (
                     <div
                       key={stat.label}
-                      className="bg-zinc-950/60 backdrop-blur-md border border-white/10 rounded-xl p-3 text-left"
+                      className="bg-zinc-950/80 border border-white/10 rounded-xl p-3 text-left"
                     >
                       <div className="text-base sm:text-lg font-bold tracking-tight text-white">
                         {stat.value}
@@ -449,7 +419,7 @@ export default function MatchaScrollHero() {
         {/* Scroll Hint on Stage 1 */}
         {activeStageIndex === 0 && (
           <div className="absolute bottom-28 inset-x-0 mx-auto flex flex-col items-center justify-center pointer-events-none z-20 transition-opacity duration-500 animate-pulse">
-            <span className="font-mono text-[10px] tracking-[0.25em] uppercase text-zinc-400 mb-2">
+            <span className="font-mono text-[10px] tracking-[0.25em] uppercase text-white mb-2 [text-shadow:0_1px_8px_rgba(0,0,0,0.8)]">
               SCROLL / DRAG TO ROTATE
             </span>
             <svg
@@ -466,7 +436,7 @@ export default function MatchaScrollHero() {
 
       {/* Floating Bottom HUD / Controller */}
       <div className="absolute bottom-8 inset-x-0 mx-auto max-w-xl px-4 z-30">
-        <div className="bg-zinc-950/80 backdrop-blur-xl border border-white/10 rounded-full px-5 py-3 shadow-[0_20px_50px_rgba(0,0,0,0.8)] flex items-center justify-between gap-4">
+        <div className="bg-zinc-950/95 border border-white/10 rounded-full px-5 py-3 shadow-[0_20px_50px_rgba(0,0,0,0.8)] flex items-center justify-between gap-4">
           
           {/* Stage Buttons */}
           <div className="flex items-center gap-1 sm:gap-2">
@@ -511,7 +481,7 @@ export default function MatchaScrollHero() {
               title="Click to scrub"
             >
               <div
-                className="h-full bg-gradient-to-r from-emerald-400 to-teal-300 transition-all duration-75 ease-out"
+                className="h-full bg-gradient-to-r from-emerald-400 to-teal-300"
                 style={{ width: `${displayProgress * 100}%` }}
               />
             </div>
