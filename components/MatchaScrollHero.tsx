@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import { Shippori_Mincho } from "next/font/google";
 import { createFrameStore, getDecodeWindowSize } from "../lib/frameStore";
 import { drawCover, fitCanvas } from "../lib/canvas";
 
@@ -13,7 +14,6 @@ interface Stage {
   description: string;
   stats: { value: string; label: string }[];
   position: "center" | "left" | "right";
-  progressTarget: number;
   range: [number, number];
 }
 
@@ -32,7 +32,6 @@ const STAGES: Stage[] = [
       { value: "30μm", label: "Stone Milled" },
     ],
     position: "left",
-    progressTarget: 0.05,
     range: [0, 0.24],
   },
   {
@@ -49,7 +48,6 @@ const STAGES: Stage[] = [
       { value: "Zero", label: "Acrid Bitterness" },
     ],
     position: "right",
-    progressTarget: 0.36,
     range: [0.25, 0.49],
   },
   {
@@ -66,7 +64,6 @@ const STAGES: Stage[] = [
       { value: "0g", label: "Added Sugars" },
     ],
     position: "left",
-    progressTarget: 0.65,
     range: [0.50, 0.74],
   },
   {
@@ -83,12 +80,12 @@ const STAGES: Stage[] = [
       { value: "Batch 04", label: "Limited Release" },
     ],
     position: "center",
-    progressTarget: 0.95,
     range: [0.75, 1.0],
   },
 ];
 
 const TOTAL_FRAMES = 190;
+const brandFont = Shippori_Mincho({ weight: "600", subsets: ["latin"] });
 // Time constant of the easing toward the input position, in seconds.
 const SMOOTHING_SECONDS = 0.15;
 
@@ -107,8 +104,6 @@ export default function MatchaScrollHero() {
   const currentProgressRef = useRef(0);
 
   const [activeStageIndex, setActiveStageIndex] = useState(0);
-  const [displayProgress, setDisplayProgress] = useState(0);
-  const [displayFrame, setDisplayFrame] = useState(1);
 
   // Frame loading, canvas drawing and smoothed playback
   useEffect(() => {
@@ -173,8 +168,6 @@ export default function MatchaScrollHero() {
       // Stage ranges have small gaps between them, so pick the last one begun.
       const stageIdx = STAGES.reduce((found, s, i) => (progress >= s.range[0] ? i : found), 0);
       setActiveStageIndex(stageIdx);
-      setDisplayProgress(progress);
-      setDisplayFrame(frame + 1);
 
       loop = settled ? 0 : requestAnimationFrame(tick);
       if (settled) lastTime = 0;
@@ -259,22 +252,6 @@ export default function MatchaScrollHero() {
     };
   }, []);
 
-  // Jump or scrub to specific stage
-  const jumpToStage = (stageIdx: number) => {
-    const stage = STAGES[stageIdx];
-    targetProgressRef.current = stage.progressTarget;
-    wakeRef.current();
-  };
-
-  // Scrub bar direct click
-  const handleScrubBarClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const newProgress = Math.max(0, Math.min(1, clickX / rect.width));
-    targetProgressRef.current = newProgress;
-    wakeRef.current();
-  };
-
   return (
     <div className="fixed inset-0 w-screen h-screen overflow-hidden bg-black text-white select-none touch-none">
       
@@ -283,21 +260,24 @@ export default function MatchaScrollHero() {
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[700px] h-[700px] bg-emerald-600/10 blur-[180px] rounded-full pointer-events-none" />
               </div>
 
-      {/* Floating Top Brand Mark */}
-      <div className="absolute top-8 left-8 md:top-12 md:left-14 z-30 flex items-center gap-3 pointer-events-none">
-        <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.9)] animate-pulse" />
-        <span className="font-mono text-[11px] tracking-[0.28em] uppercase text-white font-semibold [text-shadow:0_1px_8px_rgba(0,0,0,0.8)]">
-          KURA LABS / KYOTO
+      {/* Floating Top Brand Mark: a seal for "kura" (storehouse) beside the name */}
+      <div className="absolute top-7 left-6 md:top-10 md:left-14 z-30 flex items-center gap-3.5 pointer-events-none">
+        <span
+          lang="ja"
+          aria-hidden="true"
+          className={`${brandFont.className} grid h-11 w-11 shrink-0 place-items-center rounded-lg bg-[#1f3d2a] text-[22px] leading-none text-[#f4ebdd] shadow-[0_6px_20px_rgba(0,0,0,0.35)] ring-1 ring-inset ring-[#f4ebdd]/30`}
+        >
+          蔵
         </span>
-      </div>
-
-      {/* Top Right Frame Status */}
-      <div className="absolute top-8 right-8 md:top-12 md:right-14 z-30 font-mono text-[11px] tracking-widest text-white hidden sm:block pointer-events-none [text-shadow:0_1px_8px_rgba(0,0,0,0.8)]">
-        <span>FRAME</span>{" "}
-        <span className="text-emerald-400">
-          {String(displayFrame).padStart(3, "0")}
+        <span className={`${brandFont.className} flex flex-col [text-shadow:0_1px_10px_rgba(0,0,0,0.7)]`}>
+          <span className="text-[22px] md:text-[26px] leading-none tracking-[0.04em] text-white">
+            Kura Labs
+          </span>
+          <span className="mt-2 flex items-center gap-2 text-[10px] uppercase leading-none tracking-[0.5em] text-emerald-100">
+            <span aria-hidden="true" className="h-px w-5 bg-emerald-200/70" />
+            Kyoto
+          </span>
         </span>
-        <span className="text-white/70"> / {TOTAL_FRAMES}</span>
       </div>
 
       {/* Center 60FPS Canvas */}
@@ -418,7 +398,7 @@ export default function MatchaScrollHero() {
 
         {/* Scroll Hint on Stage 1 */}
         {activeStageIndex === 0 && (
-          <div className="absolute bottom-28 inset-x-0 mx-auto flex flex-col items-center justify-center pointer-events-none z-20 transition-opacity duration-500 animate-pulse">
+          <div className="absolute bottom-8 inset-x-0 mx-auto flex flex-col items-center justify-center pointer-events-none z-20 transition-opacity duration-500 animate-pulse">
             <span className="font-mono text-[10px] tracking-[0.25em] uppercase text-white mb-2 [text-shadow:0_1px_8px_rgba(0,0,0,0.8)]">
               SCROLL / DRAG TO ROTATE
             </span>
@@ -432,65 +412,6 @@ export default function MatchaScrollHero() {
             </svg>
           </div>
         )}
-      </div>
-
-      {/* Floating Bottom HUD / Controller */}
-      <div className="absolute bottom-8 inset-x-0 mx-auto max-w-xl px-4 z-30">
-        <div className="bg-zinc-950/95 border border-white/10 rounded-full px-5 py-3 shadow-[0_20px_50px_rgba(0,0,0,0.8)] flex items-center justify-between gap-4">
-          
-          {/* Stage Buttons */}
-          <div className="flex items-center gap-1 sm:gap-2">
-            {STAGES.map((s, idx) => {
-              const isActive = activeStageIndex === idx;
-              return (
-                <button
-                  key={s.id}
-                  onClick={() => jumpToStage(idx)}
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full font-mono text-[11px] transition-all duration-300 cursor-pointer ${
-                    isActive
-                      ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 shadow-[0_0_15px_rgba(52,211,153,0.3)] font-semibold"
-                      : "text-zinc-500 hover:text-zinc-300 hover:bg-white/5"
-                  }`}
-                >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full transition-all ${
-                      isActive ? "bg-emerald-400 scale-125" : "bg-zinc-600"
-                    }`}
-                  />
-                  <span>{s.number}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Active Stage Label */}
-          <div className="hidden sm:flex flex-col text-right">
-            <span className="font-mono text-[9px] uppercase tracking-widest text-zinc-500">
-              CURRENT STAGE
-            </span>
-            <span className="text-xs font-mono font-medium text-white tracking-wide truncate max-w-[120px]">
-              {STAGES[activeStageIndex].title}
-            </span>
-          </div>
-
-          {/* Interactive Scrub Bar & Percentage */}
-          <div className="flex items-center gap-3">
-            <div
-              onClick={handleScrubBarClick}
-              className="w-16 sm:w-24 h-2 bg-white/10 hover:bg-white/20 rounded-full overflow-hidden cursor-pointer relative"
-              title="Click to scrub"
-            >
-              <div
-                className="h-full bg-gradient-to-r from-emerald-400 to-teal-300"
-                style={{ width: `${displayProgress * 100}%` }}
-              />
-            </div>
-            <span className="font-mono text-[10px] text-zinc-400 w-8 text-right">
-              {Math.round(displayProgress * 100)}%
-            </span>
-          </div>
-
-        </div>
       </div>
 
     </div>
